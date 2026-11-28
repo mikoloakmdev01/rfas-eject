@@ -1,0 +1,67 @@
+# Dual-binary one-shot upgrade job image: carries the TARGET major as the
+# base plus the SOURCE major's server binaries, so pg_upgrade can drive both
+# clusters. Built per (FROM_VERSION, TO_VERSION) pair, e.g.:
+#
+#   docker build -f Dockerfile.upgrade \
+#     --build-arg FROM_VERSION=16 --build-arg TO_VERSION=17 \
+#     -t postgres-upgrade:16-17 .
+#
+# The entrypoint (upgrade-job.sh) is the whole program: check / upgrade /
+# status / manifest modes, documented in the script header. It runs against
+# the database service's own volume while the service is stopped.
+ARG TO_VERSION=17
+# Same explicit distro pin as the runtime images (see Dockerfile.<major>):
+# pg_upgrade initdb's the target cluster and stamps its collation versions
+# with THIS image's glibc, so the job must run on the same Debian release
+# as the runtime image that will serve the upgraded cluster — otherwise the
+# first runtime boot sees a spurious (or, worse, masked) collation change.
+ARG DEBIAN_RELEASE=trixie
+FROM postgres:${TO_VERSION}-${DEBIAN_RELEASE}
+
+ARG FROM_VERSION=16
+ARG TO_VERSION
+ENV PG_UPGRADE_FROM=${FROM_VERSION}
+ENV PG_UPGRADE_TO=${TO_VERSION}
+
+# The official image's PGDG apt source is pinned to its own major's component;
+# widen it so the source major's packages resolve too. pgvector and pgaudit
+# install for BOTH majors: pg_upgrade starts the old server (its loaded
+# libraries must resolve — a volume that preloads pgaudit needs the source
+# major's .so) and the new cluster must be able to load every library the old
+# one references (pgaudit's event-trigger functions point at $libdir/pgaudit),
+# or --check fails with "loadable libraries" errors.
+# CI content key (see the build workflow's content gate) — busts this layer
+# exactly when the repo code, the upstream base, or Debian's pending-fix set
+# moved, and keeps it byte-cached (stable digest) otherwise.
+ARG PKG_REFRESH=none
+RUN echo "refresh key: ${PKG_REFRESH}" \
+    && sed -ri "s/^(deb .*pgdg main).*$/\1 ${FROM_VERSION} ${TO_VERSION}/" /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    # Hold the BASE image's installed PG packages (the target major) across
+    # the OS upgrade, the same invariant the runtime images enforce (#118).
+    # The source major is NOT installed in the base — it is installed after
+    # the upgrade — and holding a package that apt must still install makes
+    # its reverse-dependencies uninstallable ("not selected for install").
+    && apt-mark hold postgresql-${TO_VERSION} postgresql-client-${TO_VERSION} \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
+      postgresql-${FROM_VERSION} \
+      postgresql-${FROM_VERSION}-pgvector \
+      postgresql-${TO_VERSION}-pgvector \
+      postgresql-${FROM_VERSION}-pgaudit \
+      postgresql-${TO_VERSION}-pgaudit \
+      jq \
+    && apt-mark unhold postgresql-${TO_VERSION} postgresql-client-${TO_VERSION} \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --chmod=755 upgrade-job.sh /usr/local/bin/upgrade-job.sh
+
+ENTRYPOINT ["upgrade-job.sh"]
+# Read-only default: production dispatch always sets UPGRADE_JOB_MODE, which
+# wins over this positional arg unconditionally (upgrade-job.sh resolves the
+# env var before ever looking at argv), so this CMD only matters for a bare
+# `docker run` with no mode specified — exactly the ad-hoc manual/incident-
+# response invocation the entrypoint's own mode-dispatch comments call out as
+# where a typo happens. Defaulting to the single most destructive mode there
+# is would be the one input this script's fail-stop design doesn't guard.
+CMD ["status"]

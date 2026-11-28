@@ -1,0 +1,155 @@
+name: E2E
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Shell unit tests: test/unit.sh runs every test/unit-*.sh against stub
+  # binaries. No image build, so they finish in seconds.
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Run shell unit tests
+        shell: bash
+        run: ./test/unit.sh
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_version: [17]
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build test image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: Dockerfile.${{ matrix.pg_version }}
+          platforms: linux/amd64
+          tags: postgres-ssl-pitr:${{ matrix.pg_version }}
+          load: true
+          cache-from: type=gha,scope=pg${{ matrix.pg_version }}
+          cache-to: type=gha,scope=pg${{ matrix.pg_version }},mode=max
+
+      - name: Run e2e harness
+        shell: bash
+        env:
+          PG_VERSION: ${{ matrix.pg_version }}
+        run: |
+          ./test/e2e.sh 2>&1 | tee "e2e-pg${PG_VERSION}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Collect failure diagnostics
+        if: failure()
+        env:
+          PG_VERSION: ${{ matrix.pg_version }}
+        run: |
+          mkdir -p failure-artifacts
+          mv "e2e-pg${PG_VERSION}.log" failure-artifacts/ 2>/dev/null || true
+          docker ps -a > failure-artifacts/docker-ps.txt 2>&1 || true
+          docker volume ls > failure-artifacts/docker-volumes.txt 2>&1 || true
+          for c in $(docker ps -aq --filter "label=postgres-ssl-e2e=1"); do
+            name=$(docker inspect -f '{{.Name}}' "$c" | sed 's|^/||')
+            docker logs --tail 200 "$c" > "failure-artifacts/container-${name}.log" 2>&1 || true
+          done
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-logs-pg${{ matrix.pg_version }}
+          path: failure-artifacts
+          retention-days: 14
+
+  # Major-upgrade harness (test/e2e-upgrade.sh): one cell per version pair.
+  # 16→17 is the fleet's common pair; 17→18 pins the majors where initdb's
+  # data-checksums default flipped (18) — every →18 upgrade would fail
+  # --check without the explicit parity flag, which only a real 18 target
+  # can regress-test. 15→16 exercises the reg*/aclitem blockers
+  # (t_check_blocker_pre16_types self-skips at FROM>=16), which the
+  # dashboard preflight also checks for and was otherwise never
+  # regression-tested anywhere in CI — pg_upgrade's own behavior here isn't
+  # a clean "any pre-16 source" rule (14→15 fires neither check; see the
+  # test's own docblock), so this cell is a pair confirmed to trigger both,
+  # not a stand-in for every pre-16 pair. 14→17 is the multi-major-jump
+  # representative: build-and-push publishes all 10 forward pairs and the
+  # product's eligibility gate allows non-adjacent targets, but until this
+  # cell no multi-hop pair had ever been executed anywhere. The
+  # harness builds its own images (FROM, TO, and the dual-binary job image),
+  # so no buildx step is needed here.
+  e2e-upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { from: 16, to: 17 }
+          - { from: 17, to: 18 }
+          - { from: 15, to: 16 }
+          - { from: 14, to: 17 }
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Run upgrade e2e harness
+        shell: bash
+        env:
+          FROM_VERSION: ${{ matrix.from }}
+          TO_VERSION: ${{ matrix.to }}
+          # Keep the harness's containers past its EXIT trap so the failure
+          # step below can still `docker logs` them (the trap otherwise
+          # removes them first, making that loop dead code). The runner VM
+          # is discarded either way.
+          E2E_KEEP_CONTAINERS: "1"
+        run: |
+          ./test/e2e-upgrade.sh 2>&1 | tee "e2e-upgrade-${FROM_VERSION}-${TO_VERSION}.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Collect failure diagnostics
+        if: failure()
+        env:
+          FROM_VERSION: ${{ matrix.from }}
+          TO_VERSION: ${{ matrix.to }}
+        run: |
+          mkdir -p failure-artifacts
+          mv "e2e-upgrade-${FROM_VERSION}-${TO_VERSION}.log" failure-artifacts/ 2>/dev/null || true
+          docker ps -a > failure-artifacts/docker-ps.txt 2>&1 || true
+          docker volume ls > failure-artifacts/docker-volumes.txt 2>&1 || true
+          for c in $(docker ps -aq --filter "label=postgres-upgrade-e2e=1"); do
+            name=$(docker inspect -f '{{.Name}}' "$c" | sed 's|^/||')
+            docker logs --tail 200 "$c" > "failure-artifacts/container-${name}.log" 2>&1 || true
+          done
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-upgrade-logs-${{ matrix.from }}-${{ matrix.to }}
+          path: failure-artifacts
+          retention-days: 14
